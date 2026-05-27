@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { initViewer, loadGeometry, setMeshMaterial, setMeshGeometry, setWireframe,
          getControls, getCamera, getCurrentMesh,
-         setExclusionOverlay, setHoverPreview, setViewerTheme,
+         setExclusionOverlay, setHoverPreview, setZoneOverlays, setViewerTheme,
          setProjection, requestRender,
          clearDiagOverlays, setDiagEdges, addDiagFaces,
          setRotationGizmo, isGizmoDragging } from './viewer.js';
@@ -50,8 +50,25 @@ let brushIsRadius      = false;
 let brushRadius        = 5.0;
 let bucketThreshold    = 20;
 let isPainting         = false;
-let selectionMode      = false;       // false = exclude painted faces; true = include only painted faces
+let selectionMode      = false;       // working-selection mode (kept false; selection buffer feeds zones)
 let _lastHoverTriIdx   = -1;          // last triangle index used for hover preview
+
+// ── Texture-zone builder state ──────────────────────────────────────────────
+// Each zone paints a region with its own displacement texture. Unpainted faces
+// stay smooth. `excludedFaces` is reused as the in-progress selection buffer
+// (committed into a zone via "Create zone"). faceZone maps each ORIGINAL face →
+// slot (0 = none, k = zones[k-1], shader slot k).
+const MAX_ZONES        = 8;
+const ZONE_COLORS      = [
+  '#e8412e', '#ff9f1c', '#f6d800', '#2ecc71',
+  '#1f8feb', '#7d4ff0', '#ff5fa2', '#16c79a',
+];
+let zones              = [];          // [{ id, name, color, faces:Set<int>, mapName, map }]
+let faceZone           = null;        // Int8Array over currentGeometry faces; slot per face
+let activeZoneId       = null;        // zone selected for painting / texture assignment
+let builderMode        = false;       // texture-zone builder open?
+let _zoneSeq           = 0;           // id generator
+let _lastHoverTriIdx2  = -1;          // (reserved)
 let placeOnFaceActive  = false;       // true while "Place on Face" mode is active
 let rotateActive       = false;       // true while rotate mode is active
 let rotateAngles       = { x: 0, y: 0, z: 0 };  // accumulated rotation in degrees
@@ -349,10 +366,14 @@ const exclThresholdSlider = document.getElementById('excl-threshold-slider');
 const exclThresholdVal    = document.getElementById('excl-threshold-val');
 const exclCount           = document.getElementById('excl-count');
 const exclClearBtn        = document.getElementById('excl-clear-btn');
-const exclModeExcludeBtn  = document.getElementById('excl-mode-exclude');
-const exclModeIncludeBtn  = document.getElementById('excl-mode-include');
+const exclModeExcludeBtn  = document.getElementById('excl-mode-exclude'); // removed (zone builder)
+const exclModeIncludeBtn  = document.getElementById('excl-mode-include'); // removed (zone builder)
 const exclSectionHeading  = document.getElementById('excl-section-heading');
 const exclHint            = document.getElementById('excl-hint');
+const zoneBuilderToggle   = document.getElementById('zone-builder-toggle');
+const zoneBuilderBody     = document.getElementById('zone-builder-body');
+const zoneCreateBtn       = document.getElementById('zone-create-btn');
+const zonesListEl         = document.getElementById('zones-list');
 
 // ── Precision masking DOM refs ────────────────────────────────────────────────
 const precisionMaskingRow     = document.getElementById('precision-masking-row');
@@ -1081,25 +1102,30 @@ async function selectPreset(idx, swatchEl, applyDefaults = true) {
     if (entry.defaultScale != null) _applyScaleU(entry.defaultScale);
   }
 
-  // If full texture is already loaded, use it directly
-  if (entry.texture) {
-    activeMapEntry = entry;
-    updatePreview();
-    return;
+  // Resolve the full-resolution entry (needed for zone assignment + export).
+  let full = entry;
+  if (!entry.texture) {
+    swatchEl.classList.add('preset-loading-full');
+    try {
+      const loaded = await loadFullPreset(idx);
+      if (gen !== _selectGeneration) return;   // user clicked another preset meanwhile
+      PRESETS[idx] = { ...entry, ...loaded };
+      full = PRESETS[idx];
+    } catch (err) {
+      console.error('Failed to load full texture:', err);
+      swatchEl.classList.remove('preset-loading-full');
+      return;
+    }
+    swatchEl.classList.remove('preset-loading-full');
   }
 
-  // Load full-resolution texture on demand
-  swatchEl.classList.add('preset-loading-full');
-  try {
-    const full = await loadFullPreset(idx);
-    if (gen !== _selectGeneration) return;   // user clicked another preset meanwhile
-    PRESETS[idx] = { ...entry, ...full };
-    activeMapEntry = PRESETS[idx];
-    swatchEl.classList.remove('preset-loading-full');
+  // In the zone builder, the grid assigns the texture to the ACTIVE zone.
+  // Otherwise keep it as the last-picked entry (aspect/fallback reference).
+  if (_activeZone()) {
+    assignTextureToActiveZone(full);
+  } else {
+    activeMapEntry = full;
     updatePreview();
-  } catch (err) {
-    console.error('Failed to load full texture:', err);
-    swatchEl.classList.remove('preset-loading-full');
   }
 }
 
@@ -1387,15 +1413,21 @@ function wireEvents() {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      activeMapEntry = await loadCustomTexture(file);
-      activeMapEntry.isCustom = true;
-      _lastCustomMap = activeMapEntry;
+      const entry = await loadCustomTexture(file);
+      entry.isCustom = true;
+      _lastCustomMap = entry;
       activeMapName.textContent = file.name;
       document.querySelectorAll('.preset-swatch').forEach(s => s.classList.remove('active'));
-      _showCustomMapThumb(activeMapEntry);
+      _showCustomMapThumb(entry);
       customMapSwatch.classList.add('active');
       resetTextureSmoothing();
-      updatePreview();
+      // In the zone builder the upload is assigned to the active zone.
+      if (_activeZone()) {
+        assignTextureToActiveZone(entry);
+      } else {
+        activeMapEntry = entry;
+        updatePreview();
+      }
     } catch (err) {
       console.error('Failed to load texture:', err);
     }
@@ -1758,8 +1790,10 @@ function wireEvents() {
     refreshExclusionOverlay();
   });
 
-  exclModeExcludeBtn.addEventListener('click', () => setSelectionMode(false));
-  exclModeIncludeBtn.addEventListener('click', () => setSelectionMode(true));
+  // ── Zone builder wiring ───────────────────────────────────────────────────
+  if (zoneBuilderToggle) zoneBuilderToggle.addEventListener('click', () => setBuilderMode(!builderMode));
+  if (zoneCreateBtn)     zoneCreateBtn.addEventListener('click', createZoneFromSelection);
+  refreshZonesUI();
 
   // ── Precision masking wiring ──────────────────────────────────────────────
   precisionMaskingToggle.addEventListener('change', () => {
@@ -1901,19 +1935,12 @@ function wireEvents() {
 
 // ── Exclusion helpers ─────────────────────────────────────────────────────────
 
+// Legacy helper retained for restore/reset flows. The Exclude/Include surface
+// mode was replaced by the zone builder; this now just clears the working
+// selection (selectionMode is always false).
 function setSelectionMode(include) {
-  if (selectionMode === include) return;
-  selectionMode = include;
-  exclModeExcludeBtn.classList.toggle('active', !selectionMode);
-  exclModeIncludeBtn.classList.toggle('active', selectionMode);
-  exclModeExcludeBtn.setAttribute('aria-pressed', String(!selectionMode));
-  exclModeIncludeBtn.setAttribute('aria-pressed', String(selectionMode));
+  selectionMode = false;
   if (exclusionTool) setExclusionTool(null);
-  exclSectionHeading.textContent = selectionMode ? t('sections.surfaceSelection') : t('sections.surfaceMasking');
-  exclHint.textContent = selectionMode
-    ? t('excl.hintInclude')
-    : t('excl.hintExclude');
-  // Clear the painted set — faces had opposite semantics in the previous mode
   excludedFaces = new Set();
   precisionExcludedFaces = new Set();
   refreshExclusionOverlay();
@@ -2619,31 +2646,16 @@ function _rotateFinalize() {
   updatePreview();
 }
 
+// Called after each paint stroke. In the zone builder the painted faces are the
+// in-progress selection: show them as a bright overlay over the coloured zones
+// and update the selection count / create button.
 function refreshExclusionOverlay() {
   if (!currentGeometry) return;
-
-  // Choose which geometry and face set to build the overlay from
-  const usePrecision = precisionMaskingEnabled && precisionGeometry;
-  const overlayGeo = usePrecision ? precisionGeometry : currentGeometry;
-  const overlayFaceSet = usePrecision ? precisionExcludedFaces : excludedFaces;
-
   _falloffDirty = true;
-
-  // Never show the flat-coloured MeshLambertMaterial overlay — the custom
-  // shader handles mask visualisation with smooth, view-dependent shading.
-  setExclusionOverlay(null);
-  const n = usePrecision ? precisionExcludedFaces.size : excludedFaces.size;
-  exclCount.textContent = selectionMode
-    ? t(n === 1 ? 'excl.faceSelected' : 'excl.facesSelected', { n: n.toLocaleString() })
-    : t(n === 1 ? 'excl.faceExcluded' : 'excl.facesExcluded', { n: n.toLocaleString() });
-
-  // Update the faceMask attribute on the active preview geometry so the shader
-  // reflects user-painted exclusions in real time.
-  const activeGeo = usePrecision
-    ? precisionGeometry
-    : (settings.useDisplacement && dispPreviewGeometry)
-      ? dispPreviewGeometry : currentGeometry;
-  updateFaceMask(activeGeo);
+  refreshZoneOverlays();
+  const n = (precisionMaskingEnabled && precisionGeometry) ? precisionExcludedFaces.size : excludedFaces.size;
+  if (zoneCreateBtn) zoneCreateBtn.disabled = !(builderMode && n > 0 && zones.length < MAX_ZONES);
+  if (exclCount) exclCount.textContent = t('zones.selectedCount', { n: n.toLocaleString() });
 }
 
 function updateBrushCursor(e) {
@@ -2901,6 +2913,7 @@ function loadDefaultCube() {
 
   // Reset exclusion state
   excludedFaces     = new Set();
+  resetZonesState();
   exclusionTool     = null;
   eraseMode         = false;
   isPainting        = false;
@@ -3038,6 +3051,7 @@ async function handleModelFile(file) {
 
     // Reset exclusion state for the new mesh
     excludedFaces     = new Set();
+    resetZonesState();
     precisionExcludedFaces = new Set();
     exclusionTool     = null;
     eraseMode         = false;
@@ -3345,6 +3359,223 @@ if (smartResBtn) smartResBtn.addEventListener('click', applySmartResolution);
  * caching issues where in-place array edits + needsUpdate could keep stale
  * GPU data on some drivers.
  */
+// Rebuild faceZone (slot per original face) from the current zones list.
+function _rebuildFaceZone() {
+  if (!currentGeometry) { faceZone = null; return; }
+  const triCount = currentGeometry.attributes.position.count / 3;
+  faceZone = new Int8Array(triCount);
+  zones.forEach((z, i) => {
+    const slot = i + 1;
+    for (const f of z.faces) if (f >= 0 && f < triCount) faceZone[f] = slot;
+  });
+}
+
+// Shader texture array: [slot0 fallback, zone1Tex, zone2Tex, …]. undefined when
+// there are no zones (single-texture/plain path).
+function _zoneTextures() {
+  if (zones.length === 0) return undefined;
+  return [null, ...zones.map(z => z.map?.texture || null)];
+}
+
+// Reset all zone state (e.g. when a new model loads — face indices differ).
+function resetZonesState() {
+  zones = [];
+  faceZone = null;
+  activeZoneId = null;
+  builderMode = false;
+  _zoneSeq = 0;
+  excludedFaces = new Set();
+  if (typeof refreshZonesUI === 'function') refreshZonesUI();
+  if (typeof refreshZoneOverlays === 'function') refreshZoneOverlays();
+  if (zoneBuilderBody) zoneBuilderBody.classList.add('hidden');
+  if (zoneBuilderToggle) zoneBuilderToggle.setAttribute('aria-pressed', 'false');
+}
+
+function _activeZone() {
+  return zones.find(z => z.id === activeZoneId) || null;
+}
+
+// Enter/exit the zone builder. In the builder the model is shown smooth with
+// coloured zone overlays + the in-progress selection; outside, the textured
+// multi-zone preview is shown.
+function setBuilderMode(on) {
+  builderMode = !!on;
+  if (zoneBuilderToggle) {
+    zoneBuilderToggle.setAttribute('aria-pressed', String(builderMode));
+    zoneBuilderToggle.classList.toggle('active', builderMode);
+    zoneBuilderToggle.textContent = builderMode ? t('zones.closeBuilder') : t('zones.openBuilder');
+  }
+  if (zoneBuilderBody) zoneBuilderBody.classList.toggle('hidden', !builderMode);
+
+  if (builderMode) {
+    if (precisionMaskingEnabled && typeof deactivatePrecisionMasking === 'function') deactivatePrecisionMasking();
+    if (activeZoneId == null && zones.length) activeZoneId = zones[0].id;
+    setExclusionTool('brush');
+  } else {
+    setExclusionTool(null);
+    excludedFaces = new Set();
+  }
+  updatePreview();      // rebuilds faceMask (0 in builder → smooth) / textured on exit
+  refreshZonesUI();
+  refreshZoneOverlays();
+  requestRender();
+}
+
+// Build coloured overlays for every zone + a bright overlay for the working
+// selection. Cleared entirely when the builder is closed.
+function refreshZoneOverlays() {
+  if (!builderMode || !currentGeometry) {
+    setZoneOverlays([]);
+    setExclusionOverlay(null);
+    return;
+  }
+  const overlays = [];
+  for (const z of zones) {
+    if (z.faces.size === 0) continue;
+    overlays.push({
+      geo: buildExclusionOverlayGeo(currentGeometry, z.faces),
+      color: z.color,
+      opacity: (z.id === activeZoneId) ? 0.85 : 0.55,
+    });
+  }
+  setZoneOverlays(overlays);
+  // Working selection (not yet committed) in bright white.
+  if (excludedFaces.size > 0) {
+    setExclusionOverlay(buildExclusionOverlayGeo(currentGeometry, excludedFaces), 0xffffff, 0.85);
+  } else {
+    setExclusionOverlay(null);
+  }
+}
+
+function _nextZoneColor() {
+  return ZONE_COLORS[zones.length % ZONE_COLORS.length];
+}
+
+function createZoneFromSelection() {
+  if (excludedFaces.size === 0 || zones.length >= MAX_ZONES || !currentGeometry) return;
+  const zone = {
+    id: ++_zoneSeq,
+    name: t('zones.zoneN', { n: zones.length + 1 }),
+    color: _nextZoneColor(),
+    faces: new Set(excludedFaces),
+    mapName: null,
+    map: null,
+  };
+  zones.push(zone);
+  activeZoneId = zone.id;
+  excludedFaces = new Set();   // selection consumed
+  _rebuildFaceZone();
+  refreshZonesUI();
+  refreshZoneOverlays();
+  updatePreview();
+  _autoSaveSettings();
+}
+
+function selectZone(id) {
+  activeZoneId = (activeZoneId === id) ? null : id;
+  refreshZonesUI();
+  refreshZoneOverlays();
+}
+
+function deleteZone(id) {
+  const idx = zones.findIndex(z => z.id === id);
+  if (idx < 0) return;
+  zones.splice(idx, 1);
+  if (activeZoneId === id) activeZoneId = zones.length ? zones[Math.max(0, idx - 1)].id : null;
+  _rebuildFaceZone();
+  refreshZonesUI();
+  refreshZoneOverlays();
+  updatePreview();
+  _autoSaveSettings();
+}
+
+// Assign a resolved map entry (preset/custom) to the active zone.
+function assignTextureToActiveZone(entry) {
+  const z = _activeZone();
+  if (!z || !entry) return;
+  z.map = entry;
+  z.mapName = entry.name;
+  refreshZonesUI();
+  updatePreview();
+  _autoSaveSettings();
+}
+
+// Render the zone list rows + sync the create button / selection count.
+function refreshZonesUI() {
+  if (zoneCreateBtn) zoneCreateBtn.disabled = !(builderMode && excludedFaces.size > 0 && zones.length < MAX_ZONES);
+  if (exclCount) exclCount.textContent = t('zones.selectedCount', { n: excludedFaces.size });
+  if (!zonesListEl) return;
+  zonesListEl.innerHTML = '';
+  zones.forEach((z) => {
+    const row = document.createElement('div');
+    row.className = 'zone-row' + (z.id === activeZoneId ? ' active' : '');
+
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'zone-color-chip';
+    chip.style.backgroundColor = z.color;
+    chip.title = t('zones.select');
+    chip.setAttribute('aria-pressed', String(z.id === activeZoneId));
+    chip.addEventListener('click', () => selectZone(z.id));
+
+    const label = document.createElement('button');
+    label.type = 'button';
+    label.className = 'zone-label';
+    label.textContent = z.map ? z.map.name : t('zones.noTexture');
+    label.title = t('zones.select');
+    label.addEventListener('click', () => selectZone(z.id));
+
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'zone-remove-btn';
+    rm.innerHTML = '&times;';
+    rm.title = t('zones.remove');
+    rm.setAttribute('aria-label', t('zones.remove'));
+    rm.addEventListener('click', () => deleteZone(z.id));
+
+    row.append(chip, label, rm);
+    zonesListEl.appendChild(row);
+  });
+}
+
+// Map a face index of the displayed `geometry` back to an ORIGINAL face index,
+// matching the logic used by updateFaceMask (disp-preview / precision / direct).
+function _originalFaceIndexFn(geometry) {
+  if (geometry === dispPreviewGeometry && dispPreviewParentMap) return (t) => dispPreviewParentMap[t];
+  if (geometry === precisionGeometry && precisionMaskingEnabled && precisionParentMap) return (t) => precisionParentMap[t];
+  return (t) => t;
+}
+
+// True when slot k refers to a zone that has a texture assigned.
+function _slotHasTexture(slot) {
+  return slot > 0 && slot <= zones.length && !!zones[slot - 1].map;
+}
+
+// Write the per-vertex `zoneIndex` attribute (texture slot, 0 = none) so the
+// shader samples the right texture per face. Sibling of updateFaceMask().
+function updateZoneAttribute(geometry) {
+  if (!geometry) return;
+  const posCount = geometry.attributes.position.count;
+  const triCount = posCount / 3;
+  const existing = geometry.getAttribute('zoneIndex');
+  const reuse = existing && existing.array.length === posCount;
+  const arr = reuse ? existing.array : new Float32Array(posCount);
+
+  if (!faceZone || zones.length === 0) {
+    arr.fill(0);
+  } else {
+    const toOrig = _originalFaceIndexFn(geometry);
+    for (let t = 0; t < triCount; t++) {
+      const o = toOrig(t);
+      let slot = (o >= 0 && o < faceZone.length) ? faceZone[o] : 0;
+      if (slot > zones.length) slot = 0;
+      arr[t * 3] = arr[t * 3 + 1] = arr[t * 3 + 2] = slot;
+    }
+  }
+  if (reuse) existing.needsUpdate = true;
+  else geometry.setAttribute('zoneIndex', new THREE.Float32BufferAttribute(arr, 1));
+}
+
 function updateFaceMask(geometry) {
   if (!geometry) return;
   const posCount = geometry.attributes.position.count;
@@ -3355,22 +3586,17 @@ function updateFaceMask(geometry) {
   const reuseBuffer = existing && existing.array.length === posCount;
   const maskArr = reuseBuffer ? existing.array : new Float32Array(posCount);
 
-  // Determine which face set to check
-  const isPrecision = (geometry === precisionGeometry && precisionMaskingEnabled);
-  const faceSet = isPrecision ? precisionExcludedFaces : excludedFaces;
-
-  // Fast path: no user exclusion active
-  if (faceSet.size === 0 && !selectionMode) {
-    maskArr.fill(1.0);
+  // faceMask = 1 only on faces belonging to a TEXTURED zone (→ bump there).
+  // Unpainted faces stay smooth. In the builder we hide bumps entirely so the
+  // user focuses on the coloured selection overlays.
+  if (builderMode || !faceZone || zones.length === 0) {
+    maskArr.fill(0.0);
   } else {
-    const isDisp = (geometry === dispPreviewGeometry && dispPreviewParentMap);
+    const toOrig = _originalFaceIndexFn(geometry);
     for (let t = 0; t < triCount; t++) {
-      // For precision geometry, t is already a precision face index.
-      // For disp preview, map through dispPreviewParentMap to original.
-      // Otherwise t is already an original face index.
-      const faceIdx = isDisp ? dispPreviewParentMap[t] : t;
-      const excluded = selectionMode ? !faceSet.has(faceIdx) : faceSet.has(faceIdx);
-      const val = excluded ? 0.0 : 1.0;
+      const o = toOrig(t);
+      const slot = (o >= 0 && o < faceZone.length) ? faceZone[o] : 0;
+      const val = _slotHasTexture(slot) ? 1.0 : 0.0;
       maskArr[t * 3]     = val;
       maskArr[t * 3 + 1] = val;
       maskArr[t * 3 + 2] = val;
@@ -3896,6 +4122,53 @@ function _filteredDisplacementImage(entry, edgeLen) {
   return { imageData: ctx.getImageData(0, 0, tw, th), width: tw, height: th };
 }
 
+// Original faces NOT in a textured zone — excluded from displacement so they
+// stay smooth in the export/bake (fed to buildCombinedFaceWeights).
+function _facesOutsideTexturedZones() {
+  const s = new Set();
+  if (!currentGeometry) return s;
+  const triCount = currentGeometry.attributes.position.count / 3;
+  for (let f = 0; f < triCount; f++) {
+    const slot = faceZone ? faceZone[f] : 0;
+    if (!_slotHasTexture(slot)) s.add(f);
+  }
+  return s;
+}
+
+// Per-zone bake data for a subdivided export geometry: a slot per export face
+// (via nearest-original-face lookup) + each zone's anti-aliased texture pixels.
+function _buildZoneExportData(subdividedGeo, edgeLen) {
+  if (!faceZone || !zones.some(z => z.map)) return null;
+  if (!triangleCentroids) {
+    const a = buildAdjacency(currentGeometry);
+    triangleAdjacency = a.adjacency;
+    triangleCentroids = a.centroids;
+    triangleFaceNormals = a.faceNormals;
+  }
+  const parentMap = buildParentFaceMap(subdividedGeo);
+  if (!parentMap) return null;
+
+  const n = subdividedGeo.attributes.position.count / 3;
+  const exportFaceZone = new Int8Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = parentMap[i];
+    let slot = (o >= 0 && o < faceZone.length) ? faceZone[o] : 0;
+    if (!_slotHasTexture(slot)) slot = 0;
+    exportFaceZone[i] = slot;
+  }
+
+  const zoneImages = [null]; // slot 0 unused
+  for (const z of zones) {
+    if (z.map) {
+      const f = _filteredDisplacementImage(z.map, edgeLen);
+      zoneImages.push({ data: f.imageData.data, width: f.width, height: f.height });
+    } else {
+      zoneImages.push(null);
+    }
+  }
+  return { zoneImages, exportFaceZone };
+}
+
 function getEffectiveMapEntry() {
   if (!activeMapEntry || settings.textureSmoothing === 0) {
     _effectiveMapCache    = null;
@@ -3955,16 +4228,17 @@ function updatePreview() {
   if (!currentGeometry || !currentBounds) return;
 
   // Texture aspect correction so non-square textures keep their proportions.
-  // A 512×279 texture needs aspectV = 512/279 ≈ 1.84 so V tiles faster (more
-  // repetitions), making each tile shorter in world-space to match the texture's
-  // wider-than-tall content.  The wider axis gets aspect = 1 (unchanged).
-  const tw = activeMapEntry?.width ?? 1, th = activeMapEntry?.height ?? 1;
+  // Zones share one global mapping, so we derive aspect from a representative
+  // textured zone (first one) — falls back to activeMapEntry, then square.
+  const aspectMap = zones.find(z => z.map)?.map || activeMapEntry;
+  const tw = aspectMap?.width ?? 1, th = aspectMap?.height ?? 1;
   const tmax = Math.max(tw, th, 1);
   const fullSettings = {
     ...settings,
     bounds: currentBounds,
     textureAspectU: tmax / Math.max(tw, 1),
     textureAspectV: tmax / Math.max(th, 1),
+    zoneTextures: _zoneTextures(),
   };
 
   // "Hide displacement map": zero the texture amplitude so the bare model shows,
@@ -3974,20 +4248,6 @@ function updatePreview() {
     fullSettings.useDisplacement = false;
   }
 
-  if (!activeMapEntry) {
-    // No map yet — plain material
-    if (previewMaterial) {
-      setMeshMaterial(null);
-      previewMaterial.dispose();
-      previewMaterial = null;
-    }
-    exportBtn.disabled = true;
-    export3mfBtn.disabled = true;
-    bakeBtn.disabled = true;
-    updateSmartResBtnState();
-    return;
-  }
-
   // Choose geometry: precision mode → subdivided preview → original
   const activeGeo = (precisionMaskingEnabled && precisionGeometry)
     ? precisionGeometry
@@ -3995,22 +4255,27 @@ function updatePreview() {
       ? dispPreviewGeometry
       : currentGeometry;
 
-  // Ensure faceMask attribute is current before rendering
+  // Ensure faceMask + zoneIndex attributes are current before rendering
   updateFaceMask(activeGeo);
+  updateZoneAttribute(activeGeo);
 
-  const effectiveEntry = getEffectiveMapEntry();
+  // Slot-0 fallback texture (unpainted faces are gated off, so it's unused);
+  // use any available zone texture so mipmaps/aspect resolve sensibly.
+  const baseTex = aspectMap?.texture || null;
 
   if (!previewMaterial) {
-    previewMaterial = createPreviewMaterial(effectiveEntry.texture, fullSettings);
+    previewMaterial = createPreviewMaterial(baseTex, fullSettings);
     loadGeometry(activeGeo, previewMaterial);
   } else {
-    updateMaterial(previewMaterial, effectiveEntry.texture, fullSettings);
+    updateMaterial(previewMaterial, baseTex, fullSettings);
   }
 
   syncBoundaryEdgeUniforms();
-  exportBtn.disabled = false;
-  export3mfBtn.disabled = false;
-  bakeBtn.disabled = isBaking;
+  // Export/bake need at least one textured zone.
+  const hasTexturedZone = zones.some(z => z.map);
+  exportBtn.disabled = !hasTexturedZone;
+  export3mfBtn.disabled = !hasTexturedZone;
+  bakeBtn.disabled = isBaking || !hasTexturedZone;
   updateSmartResBtnState();
 }
 
@@ -4357,8 +4622,11 @@ async function toggleDisplacementPreview(enable) {
   if (!enable) {
     // Revert to original geometry with bump-only shading.
     if (currentGeometry && previewMaterial) {
-      updateMaterial(previewMaterial, getEffectiveMapEntry()?.texture, { ...settings, bounds: currentBounds });
+      const baseTex = (zones.find(z => z.map)?.map?.texture) || getEffectiveMapEntry()?.texture || null;
+      updateMaterial(previewMaterial, baseTex,
+        { ...settings, bounds: currentBounds, zoneTextures: _zoneTextures() });
       updateFaceMask(currentGeometry);
+      updateZoneAttribute(currentGeometry);
       setMeshGeometry(currentGeometry);
     }
     // Dispose the subdivided preview geometry (no longer on the mesh)
@@ -4370,8 +4638,8 @@ async function toggleDisplacementPreview(enable) {
     return;
   }
 
-  // Need a model and texture to subdivide
-  if (!currentGeometry || !currentBounds || !activeMapEntry) {
+  // Need a model and at least one textured zone to subdivide/displace
+  if (!currentGeometry || !currentBounds || !zones.some(z => z.map)) {
     dispPreviewToggle.checked = false;
     settings.useDisplacement = false;
     return;
@@ -4455,14 +4723,16 @@ async function toggleDisplacementPreview(enable) {
     // Use the face parent IDs tracked through subdivision (O(n) instead of spatial search)
     dispPreviewParentMap = activeParents;
     updateFaceMask(activeGeo);
+    updateZoneAttribute(activeGeo);
 
     // Force material recreation so it binds the new geometry with smoothNormal
     if (previewMaterial) {
       previewMaterial.dispose();
       previewMaterial = null;
     }
-    const fullSettings = { ...settings, bounds: currentBounds };
-    previewMaterial = createPreviewMaterial(getEffectiveMapEntry().texture, fullSettings);
+    const baseTex = (zones.find(z => z.map)?.map?.texture) || getEffectiveMapEntry()?.texture || null;
+    const fullSettings = { ...settings, bounds: currentBounds, zoneTextures: _zoneTextures() };
+    previewMaterial = createPreviewMaterial(baseTex, fullSettings);
     setMeshGeometry(dispPreviewGeometry);
     setMeshMaterial(previewMaterial);
 
@@ -4548,10 +4818,9 @@ async function handleExport(format = 'stl') {
     // Faces masked by top/bottom angle limits are treated the same as user-excluded faces
     // so subdivision skips their interior edges too, saving triangles where no
     // displacement will be applied.
-    const hasAngleMask = settings.bottomAngleLimit > 0 || settings.topAngleLimit > 0;
-    const faceWeights = (excludedFaces.size > 0 || selectionMode || hasAngleMask)
-      ? buildCombinedFaceWeights(currentGeometry, excludedFaces, selectionMode, settings)
-      : null;
+    // Faces outside any textured zone are excluded so they stay smooth.
+    const exclForExport = _facesOutsideTexturedZones();
+    const faceWeights = buildCombinedFaceWeights(currentGeometry, exclForExport, false, settings);
 
     let safetyCapHit;
     ({ geometry: subdivided, safetyCapHit } = await subdivide(
@@ -4596,8 +4865,9 @@ async function handleExport(format = 'stl') {
     const subTriCount = subdivided.attributes.position.count / 3;
     setProgress(0.38, t('progress.applyingDisplacement', { n: subTriCount.toLocaleString() }));
 
-    const exportEntry = getEffectiveMapEntry();
-    const exportImg = _filteredDisplacementImage(exportEntry, settings.refineLength);
+    const baseEntry = zones.find(z => z.map)?.map || getEffectiveMapEntry();
+    const exportImg = _filteredDisplacementImage(baseEntry, settings.refineLength);
+    const zoneExport = _buildZoneExportData(subdivided, settings.refineLength);
     displaced = await runAsync(() =>
       applyDisplacement(
         subdivided,
@@ -4606,7 +4876,8 @@ async function handleExport(format = 'stl') {
         exportImg.height,
         settings,
         currentBounds,
-        (p) => setProgress(0.38 + p * 0.32, t('progress.displacingVertices'))
+        (p) => setProgress(0.38 + p * 0.32, t('progress.displacingVertices')),
+        zoneExport
       )
     );
     if (exportToken !== myToken) return;
@@ -4812,10 +5083,9 @@ async function bakeTextures() {
 
     // Mirror handleExport's pre-flight: combine user mask + angle masking
     // into per-vertex weights for subdivision.
-    const hasAngleMask = settings.bottomAngleLimit > 0 || settings.topAngleLimit > 0;
-    const faceWeights = (excludedFaces.size > 0 || selectionMode || hasAngleMask)
-      ? buildCombinedFaceWeights(currentGeometry, excludedFaces, selectionMode, settings)
-      : null;
+    // Faces outside any textured zone are excluded so they stay smooth.
+    const exclForBake = _facesOutsideTexturedZones();
+    const faceWeights = buildCombinedFaceWeights(currentGeometry, exclForBake, false, settings);
 
     let faceParentId;
     ({ geometry: subdivided, faceParentId } = await subdivide(
@@ -4862,8 +5132,9 @@ async function bakeTextures() {
     const subTriCount = subdivided.attributes.position.count / 3;
     setBakeProgress(0.47, t('progress.applyingDisplacement', { n: subTriCount.toLocaleString() }));
 
-    const exportEntry = getEffectiveMapEntry();
-    const bakeImg = _filteredDisplacementImage(exportEntry, settings.refineLength);
+    const baseEntry = zones.find(z => z.map)?.map || getEffectiveMapEntry();
+    const bakeImg = _filteredDisplacementImage(baseEntry, settings.refineLength);
+    const zoneExport = _buildZoneExportData(subdivided, settings.refineLength);
     displaced = await runAsync(() =>
       applyDisplacement(
         subdivided,
@@ -4872,7 +5143,8 @@ async function bakeTextures() {
         bakeImg.height,
         settings,
         currentBounds,
-        (p) => setBakeProgress(0.47 + p * 0.40, t('progress.displacingVertices'))
+        (p) => setBakeProgress(0.47 + p * 0.40, t('progress.displacingVertices')),
+        zoneExport
       )
     );
 
@@ -5500,47 +5772,62 @@ function _geometryToBinarySTL(geo) {
  * base-geometry indices via `precisionParentMap`, mirroring the collapse that
  * happens when the user disables precision (line 3193).
  */
+// Snapshot the texture zones (model-dependent: face indices reference the mesh).
 function _collectCurrentMask() {
-  let liveExcluded;
-  if (precisionMaskingEnabled && precisionParentMap && precisionExcludedFaces.size > 0) {
-    liveExcluded = new Set();
-    for (const pf of precisionExcludedFaces) liveExcluded.add(precisionParentMap[pf]);
-  } else {
-    liveExcluded = excludedFaces;
-  }
-  // Include-mode with zero painted = "mask everything" — also worth preserving.
-  if (liveExcluded.size === 0 && !selectionMode) return null;
-  return { selectionMode, excluded: [...liveExcluded] };
+  if (zones.length === 0) return null;
+  return {
+    zones: zones.map(z => ({
+      name: z.name, color: z.color, mapName: z.mapName, faces: [...z.faces],
+    })),
+  };
 }
 
 /**
- * Apply a saved mask to the currently-loaded geometry. Filters out indices
- * that would be out-of-range for the loaded mesh (defensive — the .bumpmesh
- * file always ships its own model, but we still validate).
+ * Apply a saved zone set to the currently-loaded geometry. Resolves preset
+ * textures by name (async). Face indices are validated against the mesh.
  */
 function _restoreMask(mask) {
   if (!currentGeometry) return;
-  // null mask = exclude-mode with zero painted faces (the implicit default).
-  // Without this branch, undoing back to the empty baseline would leave the
-  // previously-painted mask on screen because the early-return skipped the
-  // clear, making subsequent undo/redo appear broken.
-  if (!mask) {
-    if (selectionMode) setSelectionMode(false); // also clears the face sets
-    excludedFaces = new Set();
-    precisionExcludedFaces = new Set();
-    refreshExclusionOverlay();
+  const triCount = (currentGeometry.attributes.position.count / 3) | 0;
+  excludedFaces = new Set();
+  precisionExcludedFaces = new Set();
+
+  if (!mask || !Array.isArray(mask.zones) || mask.zones.length === 0) {
+    zones = [];
+    activeZoneId = null;
+    _rebuildFaceZone();
+    refreshZonesUI();
+    refreshZoneOverlays();
+    updatePreview();
     return;
   }
-  const triCount = (currentGeometry.attributes.position.count / 3) | 0;
-  // setSelectionMode clears any current paint, so flip mode FIRST then seed.
-  if (mask.selectionMode === true)  setSelectionMode(true);
-  else if (mask.selectionMode === false && selectionMode) setSelectionMode(false);
 
-  const valid = (Array.isArray(mask.excluded) ? mask.excluded : [])
-    .filter(i => Number.isInteger(i) && i >= 0 && i < triCount);
-  excludedFaces = new Set(valid);
-  precisionExcludedFaces = new Set(); // precision rebuilds from this on demand
-  refreshExclusionOverlay();
+  zones = mask.zones.slice(0, MAX_ZONES).map((z) => ({
+    id: ++_zoneSeq,
+    name: z.name || t('zones.zoneN', { n: _zoneSeq }),
+    color: z.color || ZONE_COLORS[(_zoneSeq - 1) % ZONE_COLORS.length],
+    faces: new Set((Array.isArray(z.faces) ? z.faces : []).filter(i => Number.isInteger(i) && i >= 0 && i < triCount)),
+    mapName: z.mapName || null,
+    map: null,
+  }));
+  activeZoneId = zones.length ? zones[0].id : null;
+  _rebuildFaceZone();
+  refreshZonesUI();
+  refreshZoneOverlays();
+  updatePreview();
+
+  // Resolve preset textures by name asynchronously, then refresh.
+  zones.forEach((z) => {
+    if (!z.mapName) return;
+    const idx = IMAGE_PRESETS.findIndex(p => p.name === z.mapName);
+    if (idx < 0) return;
+    loadFullPreset(idx).then((full) => {
+      PRESETS[idx] = { ...(PRESETS[idx] || IMAGE_PRESETS[idx]), ...full };
+      z.map = PRESETS[idx];
+      refreshZonesUI();
+      updatePreview();
+    }).catch(() => {});
+  });
 }
 
 function _downloadBlob(blob, filename) {

@@ -418,21 +418,15 @@
           <input type="number" class="val" id="top-angle-limit-val" value="0" min="0" max="90" step="1" />
         </div>
 
-        <!-- By Surface -->
-        <h3 class="panel-subsection-heading" id="excl-section-heading" data-i18n="sections.surfaceMasking" data-i18n-title="tooltips.surfaceMasking" title="Mask surfaces to control which areas receive displacement.">By Surface ⓘ</h3>
-        <p id="excl-hint" class="excl-hint" style="display:none"></p>
+        <!-- Texture zones (builder) -->
+        <h3 class="panel-subsection-heading" id="excl-section-heading" data-i18n="sections.textureZones" data-i18n-title="tooltips.textureZones" title="Build distinct zones and give each its own bump texture. Outside any zone the model stays smooth.">Texture zones ⓘ</h3>
 
-        <!-- Mode toggle: Exclude / Include Only -->
-        <div class="excl-mode-row">
-          <div class="excl-seg">
-            <button id="excl-mode-exclude" class="excl-seg-btn active" aria-pressed="true"
-              data-i18n="excl.modeExclude" data-i18n-title="excl.modeExcludeTitle"
-              title="Exclude mode: painted surfaces will not receive texture displacement">Exclude</button>
-            <button id="excl-mode-include" class="excl-seg-btn" aria-pressed="false"
-              data-i18n="excl.modeIncludeOnly" data-i18n-title="excl.modeIncludeOnlyTitle"
-              title="Include Only mode: only painted surfaces will receive texture displacement">Include Only</button>
-          </div>
-        </div>
+        <button id="zone-builder-toggle" class="excl-tool-btn zone-builder-toggle" aria-pressed="false"
+          data-i18n="zones.openBuilder" data-i18n-title="zones.openBuilderTitle"
+          title="Open the zone builder to paint regions and assign textures">Open zone builder</button>
+
+        <div id="zone-builder-body" class="zone-builder-body hidden">
+        <p id="excl-hint" class="excl-hint" data-i18n="zones.hint">Paint a selection, then “Create zone”. Each zone gets a colour — select it and pick a texture from the grid above. Hold Shift to erase.</p>
 
         <!-- Tool buttons -->
         <div class="excl-tools">
@@ -495,12 +489,22 @@
           <input type="number" class="val" id="excl-threshold-val" value="20" min="0" max="180" step="1" />
         </div>
 
-        <!-- Footer: count + clear -->
+        <!-- Footer: selection count + clear selection -->
         <div class="excl-footer">
-          <span id="excl-count" class="excl-count">0 faces masked</span>
+          <span id="excl-count" class="excl-count">0</span>
           <span id="excl-shift-hint" class="excl-shift-hint" data-i18n="excl.shiftHint">Hold Shift to erase</span>
-          <button id="excl-clear-btn" class="excl-clear-btn" data-i18n="ui.clearAll">Clear All</button>
+          <button id="excl-clear-btn" class="excl-clear-btn" data-i18n="zones.clearSelection">Clear selection</button>
         </div>
+
+        <!-- Create zone from the current selection -->
+        <button id="zone-create-btn" class="excl-tool-btn zone-create-btn" disabled
+          data-i18n="zones.create" data-i18n-title="zones.createTitle"
+          title="Create a zone from the painted selection">+ Create zone from selection</button>
+
+        <!-- Zone list -->
+        <div id="zones-list" class="zones-list"></div>
+
+        </div><!-- /zone-builder-body -->
 
         <!-- Debug: stats for last picked triangle (sliver/edge-length investigation) -->
         <pre id="masking-tri-debug" class="masking-tri-debug" hidden></pre>

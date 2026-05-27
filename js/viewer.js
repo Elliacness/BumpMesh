@@ -23,6 +23,7 @@ let exclusionMesh = null;    // flat orange overlay for user-excluded faces
 let hoverMesh = null;        // semi-transparent yellow bucket-fill preview
 let _exclMaterial = null;
 let _hoverMaterial = null;
+let zoneOverlayMeshes = [];  // per-zone coloured overlays (texture-zone builder)
 let _needsRender = true;
 let _diagEdges = null;       // LineSegments2 for open/non-manifold edges
 let _diagFaces = [];         // Array of THREE.Mesh overlays for face highlights
@@ -735,6 +736,42 @@ export function setExclusionOverlay(overlayGeo, color = 0xff6600, opacity = 1.0)
   exclusionMesh = new THREE.Mesh(overlayGeo, _exclMaterial);
   exclusionMesh.renderOrder = 1;
   scene.add(exclusionMesh);
+  requestRender();
+}
+
+/**
+ * Replace (or clear) the per-zone coloured overlays used by the texture-zone
+ * builder. Each entry renders the given geometry in its own colour.
+ * Pass an empty array (or null) to clear all zone overlays.
+ *
+ * @param {Array<{geo: THREE.BufferGeometry, color: number|string, opacity?: number}>|null} overlays
+ */
+export function setZoneOverlays(overlays) {
+  // Dispose previous zone overlays
+  for (const m of zoneOverlayMeshes) {
+    scene.remove(m);
+    m.geometry.dispose();
+    m.material.dispose();
+  }
+  zoneOverlayMeshes = [];
+  if (!overlays || overlays.length === 0) { requestRender(); return; }
+  for (const o of overlays) {
+    if (!o.geo || o.geo.attributes.position.count === 0) continue;
+    const opacity = o.opacity ?? 0.75;
+    const mat = new THREE.MeshLambertMaterial({
+      color: o.color,
+      side: THREE.DoubleSide,
+      transparent: opacity < 1.0,
+      opacity,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    const mesh = new THREE.Mesh(o.geo, mat);
+    mesh.renderOrder = 1;
+    scene.add(mesh);
+    zoneOverlayMeshes.push(mesh);
+  }
   requestRender();
 }
 

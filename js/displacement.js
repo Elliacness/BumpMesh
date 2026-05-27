@@ -17,9 +17,15 @@ import { computeUV, getDominantCubicAxis, getCubicBlendWeights } from './mapping
  * @param {object}               settings  – { mappingMode, scaleU, scaleV, amplitude, offsetU, offsetV }
  * @param {object}               bounds    – { min, max, center, size } (THREE.Vector3)
  * @param {function}             [onProgress]
+ * @param {object}               [zoneOpts] – per-zone textures:
+ *        { zoneImages: [{data,width,height}|null, …] (slot 0 unused),
+ *          exportFaceZone: Int8Array (texture slot per geometry triangle, 0 = none) }
+ *        When given, each face samples its zone's texture (UV/aspect shared).
  * @returns {THREE.BufferGeometry}  new non-indexed geometry with displaced positions
  */
-export function applyDisplacement(geometry, imageData, imgWidth, imgHeight, settings, bounds, onProgress) {
+export function applyDisplacement(geometry, imageData, imgWidth, imgHeight, settings, bounds, onProgress, zoneOpts) {
+  const _zoneImages     = zoneOpts && zoneOpts.zoneImages;
+  const _exportFaceZone = zoneOpts && zoneOpts.exportFaceZone;
   const posAttr = geometry.attributes.position;
   const nrmAttr = geometry.attributes.normal;
   const count   = posAttr.count;
@@ -417,6 +423,15 @@ export function applyDisplacement(geometry, imageData, imgWidth, imgHeight, sett
     if (dispCacheSet[vid]) continue;
     dispCacheSet[vid] = 1;
 
+    // Per-zone texture: pick this position's representative face zone (the first
+    // face that owns it). UV/aspect stay shared so tiling matches the preview.
+    let _data = imageData.data, _w = imgWidth, _h = imgHeight;
+    if (_exportFaceZone) {
+      const _slot = _exportFaceZone[(i / 3) | 0] | 0;
+      const _zi = _slot > 0 && _zoneImages ? _zoneImages[_slot] : null;
+      if (_zi) { _data = _zi.data; _w = _zi.width; _h = _zi.height; }
+    }
+
     tmpPos.fromBufferAttribute(posAttr, i);
 
     // Cubic: derive blend weights from the *smooth* per-vertex normal so that
@@ -462,19 +477,19 @@ export function applyDisplacement(geometry, imageData, imgWidth, imgHeight, sett
           let rawU = (tmpPos.y-bounds.min.y)/md;
           if (smoothNrmX[vid] < 0) rawU = -rawU;
           const uv = _cubicUV(rawU, (tmpPos.z-bounds.min.z)/md, settings, rotRad, aspectU, aspectV);
-          grey += sampleBilinear(imageData.data, imgWidth, imgHeight, uv.u, uv.v) * wX;
+          grey += sampleBilinear(_data, _w, _h, uv.u, uv.v) * wX;
         }
         if (wY > 0) { // Y-dominant → XZ projection
           let rawU = (tmpPos.x-bounds.min.x)/md;
           if (smoothNrmY[vid] > 0) rawU = -rawU;
           const uv = _cubicUV(rawU, (tmpPos.z-bounds.min.z)/md, settings, rotRad, aspectU, aspectV);
-          grey += sampleBilinear(imageData.data, imgWidth, imgHeight, uv.u, uv.v) * wY;
+          grey += sampleBilinear(_data, _w, _h, uv.u, uv.v) * wY;
         }
         if (wZ > 0) { // Z-dominant → XY projection
           let rawU = (tmpPos.x-bounds.min.x)/md;
           if (smoothNrmZ[vid] < 0) rawU = -rawU;
           const uv = _cubicUV(rawU, (tmpPos.y-bounds.min.y)/md, settings, rotRad, aspectU, aspectV);
-          grey += sampleBilinear(imageData.data, imgWidth, imgHeight, uv.u, uv.v) * wZ;
+          grey += sampleBilinear(_data, _w, _h, uv.u, uv.v) * wZ;
         }
         dispCacheVal[vid] = grey;
         continue;
@@ -493,10 +508,10 @@ export function applyDisplacement(geometry, imageData, imgWidth, imgHeight, sett
     if (uvResult.triplanar) {
       grey = 0;
       for (const s of uvResult.samples) {
-        grey += sampleBilinear(imageData.data, imgWidth, imgHeight, s.u, s.v) * s.w;
+        grey += sampleBilinear(_data, _w, _h, s.u, s.v) * s.w;
       }
     } else {
-      grey = sampleBilinear(imageData.data, imgWidth, imgHeight, uvResult.u, uvResult.v);
+      grey = sampleBilinear(_data, _w, _h, uvResult.u, uvResult.v);
     }
     dispCacheVal[vid] = grey;
   }

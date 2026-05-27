@@ -61,6 +61,18 @@ function resolveFilament(settings) {
   return { ...preset, color: hexToVec3(settings?.filamentColor || DEFAULT_FILAMENT_COLOR) };
 }
 
+// Build the 8-slot zone texture array + active count for the shader.
+// settings.zoneTextures is [slot0, zone1Tex, zone2Tex, …]; slot 0 is a fallback
+// (unpainted faces are gated off by faceMask, so their sample is unused).
+function buildZoneMaps(settings, fallbackTex) {
+  const fallback = fallbackTex || createFallbackTexture();
+  const zt = Array.isArray(settings?.zoneTextures) ? settings.zoneTextures : null;
+  const arr = new Array(8);
+  for (let i = 0; i < 8; i++) arr[i] = (zt && zt[i]) || fallback;
+  const count = zt ? Math.min(8, Math.max(1, zt.length)) : 1;
+  return { array: arr, count };
+}
+
 // Ridge amplitude for the layer-line bump. Scaled by layer height so thicker
 // layers read as coarser steps, matching real FDM prints. 0 when disabled.
 function resolveLayerStrength(settings) {
@@ -95,6 +107,8 @@ function hexToVec3(hex) {
 
 const sharedGLSL = /* glsl */`
   uniform sampler2D displacementMap;
+  uniform sampler2D zoneMaps[8];    // per-zone displacement textures (slot 0 = fallback)
+  uniform int       zoneCount;      // number of active slots in zoneMaps
   uniform float     dispLod;        // mip level for vertex-stage displacement (anti-aliasing)
   uniform int       mappingMode;
   uniform vec2      scaleUV;
@@ -162,25 +176,43 @@ const sharedGLSL = /* glsl */`
     return blendedWeights / (dot(blendedWeights, vec3(1.0)) + 1e-6);
   }
 
+  // Per-invocation texture-zone slot (0 = none/fallback, 1..8 = zone). Set in main().
+  int gZone;
+
+  // Stage-aware single-texture sampler. Vertex stage samples a mesh-matched mip
+  // (anti-aliasing); fragment stage uses screen-space mipmapping for crisp bump.
+  #ifdef STAGE_VERTEX
+    #if __VERSION__ >= 300
+      #define ZTEX(s, uv) textureLod(s, uv, dispLod).r
+    #else
+      #define ZTEX(s, uv) texture2DLod(s, uv, dispLod).r
+    #endif
+  #else
+    #define ZTEX(s, uv) texture2D(s, uv).r
+  #endif
+
+  // Select the texture for the current face's zone. GLSL ES 1.00 forbids
+  // indexing a sampler array with a non-constant expression, so unroll with
+  // literal indices.
+  float sampleZoneTex(vec2 uv) {
+    if (gZone == 1 && zoneCount > 1) return ZTEX(zoneMaps[1], uv);
+    if (gZone == 2 && zoneCount > 2) return ZTEX(zoneMaps[2], uv);
+    if (gZone == 3 && zoneCount > 3) return ZTEX(zoneMaps[3], uv);
+    if (gZone == 4 && zoneCount > 4) return ZTEX(zoneMaps[4], uv);
+    if (gZone == 5 && zoneCount > 5) return ZTEX(zoneMaps[5], uv);
+    if (gZone == 6 && zoneCount > 6) return ZTEX(zoneMaps[6], uv);
+    if (gZone == 7 && zoneCount > 7) return ZTEX(zoneMaps[7], uv);
+    return ZTEX(zoneMaps[0], uv);
+  }
+
   // Sample after applying scale + tiling (aspect-corrected).
-  // Vertex stage: sample a mip level matching the mesh density (texture2DLod) so
-  // vertex displacement can't under-sample a fine texture into moiré. Fragment
-  // stage: plain texture2D (mipmapping via screen-space derivatives) for crisp bump.
   float sampleMap(vec2 rawUV) {
     vec2 uv = (rawUV * textureAspect) / scaleUV + offsetUV;
     float c = cos(rotation); float s = sin(rotation);
     uv -= 0.5;
     uv  = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y);
     uv += 0.5;
-    #ifdef STAGE_VERTEX
-      #if __VERSION__ >= 300
-        return textureLod(displacementMap, uv, dispLod).r;
-      #else
-        return texture2DLod(displacementMap, uv, dispLod).r;
-      #endif
-    #else
-      return texture2D(displacementMap, uv).r;
-    #endif
+    return sampleZoneTex(uv);
   }
 
   // Compute displacement height at a world-space point.
@@ -299,6 +331,8 @@ const vertexShader = /* glsl */`
   attribute float faceMask;
   attribute float boundaryFalloffAttr;
   attribute float boundaryMaskTypeAttr;
+  attribute float zoneIndex;       // per-face texture-zone slot (0 = none)
+  varying   float vZone;           // forwarded to fragment (constant per face)
 
   varying vec3  vModelPos;    // ORIGINAL model-space position → UV computation in fragment
   varying vec3  vModelNormal; // model-space face normal       → stable UV blending
@@ -317,6 +351,8 @@ const vertexShader = /* glsl */`
     // smooth/interpolated normals from subdivision don't cause mask bleeding.
     vec3 fN = length(faceNormal) > 1e-6 ? normalize(faceNormal) : safeN;
     vec3 pos = position;
+    gZone = int(zoneIndex + 0.5);
+    vZone = zoneIndex;
 
     // Surface angle masking — hard per-face cutoff using flat face normal
     float surfaceAngle = degrees(acos(clamp(abs(fN.z), 0.0, 1.0)));
@@ -388,6 +424,7 @@ const fragmentShader = /* glsl */`
   varying float vMaskType;
   varying vec3  vBuildAxis;
   varying float vBuildCoord;
+  varying float vZone;
 
   // Fragment-only wrapper: compute face-stable projection normal via dFdx
   // then delegate to the shared height function.
@@ -419,6 +456,7 @@ const fragmentShader = /* glsl */`
   }
 
   void main() {
+    gZone = int(vZone + 0.5);
     // Flip normal for back faces so flipped-winding geometry still lights correctly.
     vec3 N = normalize(vNormal) * (gl_FrontFacing ? 1.0 : -1.0);
     float h = getHeight();
@@ -504,13 +542,10 @@ const fragmentShader = /* glsl */`
     }
 
     // ── Shading ───────────────────────────────────────────────────────────
-    // The textured surface uses the user-chosen filament colour + finish.
-    // Masked areas keep diagnostic overlay colours (orange = user-excluded,
-    // grey = angle-masked) shaded with a fixed glossy finish so they stay
-    // readable regardless of the selected filament.
-    vec3 userMaskColor  = vec3(0.85, 0.40, 0.15);
-    vec3 angleMaskColor = vec3(0.45, 0.48, 0.50);
-
+    // The whole model uses the filament colour + finish. Where there is no
+    // textured zone (maskBlend 0) the bump is already zero, so the surface
+    // simply reads as smooth filament. Zone highlighting in the builder is
+    // drawn as separate coloured overlays, not tinted here.
     vec3 L1 = normalize(vec3( 0.5,  0.8,  1.0));
     vec3 L2 = normalize(vec3(-0.5, -0.2, -0.6));
     vec3 V  = normalize(-vViewPos);
@@ -518,22 +553,7 @@ const fragmentShader = /* glsl */`
     float diff1 = max(dot(bumpN, L1), 0.0);
     float diff2 = max(dot(bumpN, L2), 0.0) * 0.35;
 
-    // Lit filament surface (colour + finish chosen by the user)
-    vec3 litFilament = shadeFilament(filamentColor, bumpN, V, L1, L2, diff1, diff2);
-
-    // Mask tint: pick colour by mask type, fixed glossy finish for legibility.
-    vec3 H1    = normalize(L1 + V);
-    float specMask = pow(max(dot(bumpN, H1), 0.0), 64.0) * 0.60;
-    float maskEffect = 1.0 - maskBlend; // 0 = fully textured, 1 = fully masked
-    float effectiveMaskType = mix(vMaskType, 0.0, step(0.5, 1.0 - vUserMask));
-    vec3 maskBase = mix(userMaskColor, angleMaskColor, effectiveMaskType);
-    vec3 litMask = maskBase * 0.55
-                 + maskBase * diff1 * vec3(1.00, 0.96, 0.88) * 0.55
-                 + maskBase * diff2 * vec3(0.80, 0.60, 0.50) * 0.15
-                 + vec3(specMask);
-
-    // Blend: 100% mask colour at the boundary, fading to 0% at falloff distance
-    vec3 color = mix(litFilament, litMask, maskEffect);
+    vec3 color = shadeFilament(filamentColor, bumpN, V, L1, L2, diff1, diff2);
 
     gl_FragColor = vec4(color, 1.0);
   }
@@ -601,6 +621,10 @@ export function updateMaterial(material, displacementTexture, settings) {
   u.layerHeight.value   = settings.layerHeight ?? 0.2;
   u.layerStrength.value = resolveLayerStrength(settings);
   u.dispLod.value       = resolveDispLod(settings, displacementTexture || u.displacementMap.value);
+
+  const zm = buildZoneMaps(settings, u.displacementMap.value);
+  u.zoneMaps.value = zm.array;
+  u.zoneCount.value = zm.count;
 }
 
 // ── Internal ──────────────────────────────────────────────────────────────────
@@ -612,8 +636,12 @@ function buildUniforms(tex, settings) {
     center: new THREE.Vector3(),
   };
   const f = resolveFilament(settings);
+  const fallbackTex = tex || createFallbackTexture();
+  const zm = buildZoneMaps(settings, fallbackTex);
   return {
-    displacementMap: { value: tex || createFallbackTexture() },
+    displacementMap: { value: fallbackTex },
+    zoneMaps:        { value: zm.array },
+    zoneCount:       { value: zm.count },
     dispLod:         { value: resolveDispLod(settings, tex) },
     mappingMode:     { value: settings.mappingMode ?? MODE_TRIPLANAR },
     scaleUV:         { value: new THREE.Vector2(settings.scaleU ?? 1, settings.scaleV ?? 1) },
