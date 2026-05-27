@@ -227,6 +227,42 @@
         </div>
       </section>
 
+      <!-- Filament Preview -->
+      <section class="panel-section">
+        <h2 data-i18n="sections.filament">Filament Preview</h2>
+        <div class="form-row">
+          <label for="filament-type" data-i18n="labels.filamentType">Material</label>
+          <select id="filament-type"></select>
+        </div>
+        <div class="form-row">
+          <label for="filament-color" data-i18n="labels.filamentColor">Color</label>
+          <div class="filament-color-row">
+            <input type="color" id="filament-color" value="#39adad" />
+            <span id="filament-color-hex" class="filament-color-hex">#39ADAD</span>
+          </div>
+        </div>
+        <div id="filament-swatches" class="filament-swatches"></div>
+        <label class="checkbox-label" for="simulate-layers" data-i18n-title="tooltips.simulateLayers" title="Adds simulated FDM layer lines along the build (Z) axis for a realistic print preview.">
+          <input type="checkbox" id="simulate-layers" />
+          <span data-i18n="labels.simulateLayers">Simulate print layers ⓘ</span>
+        </label>
+        <label class="checkbox-label" for="hide-displacement-map" data-i18n-title="tooltips.hideDisplacementMap" title="Hides the texture so you can preview the bare model — useful to inspect just the simulated print layers.">
+          <input type="checkbox" id="hide-displacement-map" />
+          <span data-i18n="labels.hideDisplacementMap">Hide displacement map ⓘ</span>
+        </label>
+        <div class="form-row" id="layer-height-row">
+          <label for="layer-height" data-i18n="labels.layerHeight">Layer height</label>
+          <select id="layer-height">
+            <option value="0.10">0.10 mm</option>
+            <option value="0.16">0.16 mm</option>
+            <option value="0.20" selected>0.20 mm</option>
+            <option value="0.24">0.24 mm</option>
+            <option value="0.28">0.28 mm</option>
+            <option value="0.38">0.38 mm</option>
+          </select>
+        </div>
+      </section>
+
       <!-- Projection -->
       <section class="panel-section">
         <h2 data-i18n="sections.projection">Projection</h2>

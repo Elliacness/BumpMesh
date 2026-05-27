@@ -9,6 +9,78 @@ export const MODE_SPHERICAL   = 4;
 export const MODE_TRIPLANAR   = 5;
 export const MODE_CUBIC       = 6;
 
+// ── Filament finish presets ─────────────────────────────────────────────────
+//
+// These describe how light interacts with a given filament *finish* — they do
+// NOT include colour (colour is chosen separately by the user). Each preset
+// feeds the shader's lighting model:
+//   specStrength – intensity of the glossy highlight
+//   shininess    – specular exponent (higher = tighter, sharper highlight)
+//   sheen        – grazing-angle rim glow (Fresnel), strong on silk/translucent
+//   metallic     – 0..1, tints the highlight toward the base colour and lowers
+//                  diffuse response (used for silk / metal-fill shimmer)
+//   ambientLevel – flat base lighting term
+//
+// `id` matches the <option value> in index.html. `label` is the i18n key.
+export const FILAMENT_PRESETS = [
+  { id: 'pla',         labelKey: 'filament.pla',         specStrength: 0.55, shininess: 56,  sheen: 0.06, metallic: 0.0,  ambientLevel: 0.55 },
+  { id: 'plaSatin',    labelKey: 'filament.plaSatin',    specStrength: 0.22, shininess: 26,  sheen: 0.04, metallic: 0.0,  ambientLevel: 0.58 },
+  { id: 'plaMatte',    labelKey: 'filament.plaMatte',    specStrength: 0.04, shininess: 6,   sheen: 0.0,  metallic: 0.0,  ambientLevel: 0.62 },
+  { id: 'plaSilk',     labelKey: 'filament.plaSilk',     specStrength: 1.15, shininess: 64,  sheen: 0.45, metallic: 0.55, ambientLevel: 0.46 },
+  { id: 'petg',        labelKey: 'filament.petg',        specStrength: 0.95, shininess: 100, sheen: 0.25, metallic: 0.0,  ambientLevel: 0.50 },
+  { id: 'petgTrans',   labelKey: 'filament.petgTrans',   specStrength: 1.0,  shininess: 110, sheen: 0.55, metallic: 0.0,  ambientLevel: 0.62 },
+  { id: 'abs',         labelKey: 'filament.abs',         specStrength: 0.28, shininess: 28,  sheen: 0.05, metallic: 0.0,  ambientLevel: 0.56 },
+  { id: 'asa',         labelKey: 'filament.asa',         specStrength: 0.36, shininess: 34,  sheen: 0.05, metallic: 0.0,  ambientLevel: 0.55 },
+  { id: 'tpu',         labelKey: 'filament.tpu',         specStrength: 0.22, shininess: 18,  sheen: 0.12, metallic: 0.0,  ambientLevel: 0.55 },
+  { id: 'nylon',       labelKey: 'filament.nylon',       specStrength: 0.18, shininess: 20,  sheen: 0.08, metallic: 0.0,  ambientLevel: 0.58 },
+  { id: 'pc',          labelKey: 'filament.pc',          specStrength: 0.65, shininess: 80,  sheen: 0.15, metallic: 0.0,  ambientLevel: 0.52 },
+  { id: 'wood',        labelKey: 'filament.wood',        specStrength: 0.05, shininess: 8,   sheen: 0.0,  metallic: 0.0,  ambientLevel: 0.60 },
+  { id: 'carbon',      labelKey: 'filament.carbon',      specStrength: 0.18, shininess: 30,  sheen: 0.06, metallic: 0.08, ambientLevel: 0.45 },
+  { id: 'metalFill',   labelKey: 'filament.metalFill',   specStrength: 0.90, shininess: 60,  sheen: 0.30, metallic: 0.85, ambientLevel: 0.40 },
+  { id: 'glow',        labelKey: 'filament.glow',        specStrength: 0.30, shininess: 30,  sheen: 0.12, metallic: 0.0,  ambientLevel: 0.72 },
+];
+
+const FILAMENT_BY_ID = Object.fromEntries(FILAMENT_PRESETS.map(p => [p.id, p]));
+const DEFAULT_FILAMENT_ID = 'pla';
+const DEFAULT_FILAMENT_COLOR = '#39adad'; // teal — preserves the tool's classic look
+
+// Mip level for vertex-stage displacement sampling. The Aperçu-3D mesh is
+// subdivided to ≈maxDim/80, so one mesh edge spans ~tmax/(80·scale) texels;
+// sampling that mip averages the texture to what the mesh can represent,
+// removing moiré. (maxDim cancels since the edge scales with it.)
+function resolveDispLod(settings, tex) {
+  const img = tex && tex.image;
+  const tmax = img ? Math.max(img.width || 0, img.height || 0, 1) : 512;
+  const scale = Math.max(1e-4, Math.min(settings?.scaleU ?? 1, settings?.scaleV ?? 1));
+  const texelsPerEdge = tmax / (80 * scale);
+  return Math.max(0, Math.log2(Math.max(1, texelsPerEdge)));
+}
+
+function resolveFilament(settings) {
+  const preset = FILAMENT_BY_ID[settings?.filamentType] || FILAMENT_BY_ID[DEFAULT_FILAMENT_ID];
+  return { ...preset, color: hexToVec3(settings?.filamentColor || DEFAULT_FILAMENT_COLOR) };
+}
+
+// Ridge amplitude for the layer-line bump. Scaled by layer height so thicker
+// layers read as coarser steps, matching real FDM prints. 0 when disabled.
+function resolveLayerStrength(settings) {
+  if (!settings?.simulateLayers) return 0.0;
+  const lh = settings.layerHeight ?? 0.2;
+  return 0.55 * (lh / 0.2);
+}
+
+function hexToVec3(hex) {
+  const h = String(hex).replace('#', '');
+  const r = parseInt(h.substring(0, 2), 16) / 255;
+  const g = parseInt(h.substring(2, 4), 16) / 255;
+  const b = parseInt(h.substring(4, 6), 16) / 255;
+  return new THREE.Vector3(
+    Number.isFinite(r) ? r : 0.5,
+    Number.isFinite(g) ? g : 0.5,
+    Number.isFinite(b) ? b : 0.5,
+  );
+}
+
 // ── GLSL source ──────────────────────────────────────────────────────────────
 //
 // Preview strategy, two modes:
@@ -23,6 +95,7 @@ export const MODE_CUBIC       = 6;
 
 const sharedGLSL = /* glsl */`
   uniform sampler2D displacementMap;
+  uniform float     dispLod;        // mip level for vertex-stage displacement (anti-aliasing)
   uniform int       mappingMode;
   uniform vec2      scaleUV;
   uniform float     amplitude;
@@ -89,14 +162,25 @@ const sharedGLSL = /* glsl */`
     return blendedWeights / (dot(blendedWeights, vec3(1.0)) + 1e-6);
   }
 
-  // Sample after applying scale + tiling (aspect-corrected)
+  // Sample after applying scale + tiling (aspect-corrected).
+  // Vertex stage: sample a mip level matching the mesh density (texture2DLod) so
+  // vertex displacement can't under-sample a fine texture into moiré. Fragment
+  // stage: plain texture2D (mipmapping via screen-space derivatives) for crisp bump.
   float sampleMap(vec2 rawUV) {
     vec2 uv = (rawUV * textureAspect) / scaleUV + offsetUV;
     float c = cos(rotation); float s = sin(rotation);
     uv -= 0.5;
     uv  = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y);
     uv += 0.5;
-    return texture2D(displacementMap, uv).r;
+    #ifdef STAGE_VERTEX
+      #if __VERSION__ >= 300
+        return textureLod(displacementMap, uv, dispLod).r;
+      #else
+        return texture2DLod(displacementMap, uv, dispLod).r;
+      #endif
+    #else
+      return texture2D(displacementMap, uv).r;
+    #endif
   }
 
   // Compute displacement height at a world-space point.
@@ -207,6 +291,7 @@ const sharedGLSL = /* glsl */`
 
 const vertexShader = /* glsl */`
   precision highp float;
+  #define STAGE_VERTEX
   ${sharedGLSL}
 
   attribute vec3  smoothNormal;
@@ -223,6 +308,8 @@ const vertexShader = /* glsl */`
   varying float vFaceMask;    // combined mask (angle + user exclusion + boundary falloff)
   varying float vUserMask;    // raw user-exclusion mask (0 = user-excluded, 1 = included)
   varying float vMaskType;    // boundary mask type (0 = user mask, 1 = angle mask)
+  varying vec3  vBuildAxis;   // view-space print build axis (model +Z) → layer-line shading
+  varying float vBuildCoord;  // model-space height along build axis → layer-line phase
 
   void main() {
     vec3 safeN = length(normal) > 1e-6 ? normalize(normal) : vec3(0.0, 0.0, 1.0);
@@ -264,6 +351,8 @@ const vertexShader = /* glsl */`
     vNormal      = normalize(normalMatrix * fN);
     vec3 sN = length(smoothNormal) > 1e-6 ? normalize(smoothNormal) : safeN;
     vSmoothNormal = normalize(normalMatrix * sN);
+    vBuildAxis   = normalize(normalMatrix * vec3(0.0, 0.0, 1.0));
+    vBuildCoord  = pos.z; // displaced model-space Z when displacement is active
     gl_Position  = projectionMatrix * mvPos;
   }
 `;
@@ -277,6 +366,18 @@ const fragmentShader = /* glsl */`
   uniform float     boundaryEdgeTexWidth;
   uniform float     boundaryFalloffDist;
 
+  // Filament appearance
+  uniform vec3      filamentColor;
+  uniform float     specStrength;
+  uniform float     shininess;
+  uniform float     sheen;
+  uniform float     metallic;
+  uniform float     ambientLevel;
+
+  // Print layer-line simulation
+  uniform float     layerHeight;    // mm; spacing between simulated layers
+  uniform float     layerStrength;  // 0 = off; normal-tilt amplitude of the ridges
+
   varying vec3  vModelPos;
   varying vec3  vModelNormal;
   varying vec3  vViewPos;
@@ -285,6 +386,8 @@ const fragmentShader = /* glsl */`
   varying float vFaceMask;
   varying float vUserMask;
   varying float vMaskType;
+  varying vec3  vBuildAxis;
+  varying float vBuildCoord;
 
   // Fragment-only wrapper: compute face-stable projection normal via dFdx
   // then delegate to the shared height function.
@@ -294,6 +397,25 @@ const fragmentShader = /* glsl */`
     vec3 _fN  = cross(_dpx, _dpy);
     vec3 PN   = length(_fN) > 1e-10 ? normalize(_fN) : vModelNormal;
     return computeHeightAtPoint(vModelPos, PN, vModelNormal);
+  }
+
+  // Filament shading: a Blinn-Phong base whose highlight tightness, strength,
+  // grazing-angle sheen and metallic tint are driven by the active filament
+  // preset. n = shading normal, v = view dir, both view-space and normalized.
+  vec3 shadeFilament(vec3 base, vec3 n, vec3 v, vec3 L1, vec3 L2,
+                     float diff1, float diff2) {
+    vec3  H1   = normalize(L1 + v);
+    float spec = pow(max(dot(n, H1), 0.0), shininess) * specStrength;
+    // Metals tint the highlight toward the base colour and damp diffuse.
+    vec3  specColor = mix(vec3(1.0), base, metallic);
+    float diffScale = mix(1.0, 0.45, metallic);
+    // Fresnel rim glow — gives silk / translucent finishes their luminous edge.
+    float fres = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 4.0);
+    return base * ambientLevel
+         + base * diff1 * vec3(1.00, 0.96, 0.88) * 0.55 * diffScale
+         + base * diff2 * vec3(0.80, 0.60, 0.50) * 0.15 * diffScale
+         + specColor * spec
+         + base * fres * sheen;
   }
 
   void main() {
@@ -362,13 +484,31 @@ const fragmentShader = /* glsl */`
     vec3 smoothN = normalize(vSmoothNormal) * (gl_FrontFacing ? 1.0 : -1.0);
     bumpN = mix(smoothN, bumpN, maskBlend);
 
+    // ── Print layer-line simulation ───────────────────────────────────────
+    // Horizontal ridges along the build axis (model +Z), spaced by layerHeight.
+    // Strongest on near-vertical walls (where FDM layers are visible) and
+    // absent on flat top/bottom faces. A screen-space fade kills moiré when the
+    // layers become sub-pixel.
+    if (layerStrength > 0.0 && layerHeight > 1e-4) {
+      vec3 axis = normalize(vBuildAxis);
+      // Up-slope tangent on the surface: direction of increasing build height.
+      vec3 tUp = axis - dot(axis, bumpN) * bumpN;
+      float wall = length(tUp);                 // 0 = flat face, 1 = vertical wall
+      if (wall > 1e-3) {
+        tUp /= wall;
+        float phase = vBuildCoord / layerHeight;
+        float slope = sin(phase * TWO_PI);      // ridge cross-section derivative
+        float aa = 1.0 - smoothstep(0.30, 0.50, fwidth(phase));
+        bumpN = normalize(bumpN - tUp * slope * layerStrength * wall * aa);
+      }
+    }
+
     // ── Shading ───────────────────────────────────────────────────────────
-    // Compute lighting identically for ALL surfaces using the teal base so
-    // that specular highlights, diffuse response, and view-dependent shading
-    // are perfectly consistent everywhere.  Mask tinting is applied AFTER
-    // lighting as a colour blend so masked areas keep the same glossy look.
-    vec3 tealBase      = vec3(0.22, 0.68, 0.68);
-    vec3 userMaskColor = vec3(0.85, 0.40, 0.15);
+    // The textured surface uses the user-chosen filament colour + finish.
+    // Masked areas keep diagnostic overlay colours (orange = user-excluded,
+    // grey = angle-masked) shaded with a fixed glossy finish so they stay
+    // readable regardless of the selected filament.
+    vec3 userMaskColor  = vec3(0.85, 0.40, 0.15);
     vec3 angleMaskColor = vec3(0.45, 0.48, 0.50);
 
     vec3 L1 = normalize(vec3( 0.5,  0.8,  1.0));
@@ -378,26 +518,22 @@ const fragmentShader = /* glsl */`
     float diff1 = max(dot(bumpN, L1), 0.0);
     float diff2 = max(dot(bumpN, L2), 0.0) * 0.35;
 
-    vec3 H1   = normalize(L1 + V);
-    float spec = pow(max(dot(bumpN, H1), 0.0), 64.0) * 0.60;
+    // Lit filament surface (colour + finish chosen by the user)
+    vec3 litFilament = shadeFilament(filamentColor, bumpN, V, L1, L2, diff1, diff2);
 
-    // Lit teal (identical for textured and masked surfaces)
-    vec3 litTeal = tealBase * 0.55
-                 + tealBase * diff1 * vec3(1.00, 0.96, 0.88) * 0.55
-                 + tealBase * diff2 * vec3(0.80, 0.60, 0.50) * 0.15
-                 + vec3(spec);
-
-    // Mask tint: pick colour by mask type, compute same lighting with that base
+    // Mask tint: pick colour by mask type, fixed glossy finish for legibility.
+    vec3 H1    = normalize(L1 + V);
+    float specMask = pow(max(dot(bumpN, H1), 0.0), 64.0) * 0.60;
     float maskEffect = 1.0 - maskBlend; // 0 = fully textured, 1 = fully masked
     float effectiveMaskType = mix(vMaskType, 0.0, step(0.5, 1.0 - vUserMask));
     vec3 maskBase = mix(userMaskColor, angleMaskColor, effectiveMaskType);
     vec3 litMask = maskBase * 0.55
                  + maskBase * diff1 * vec3(1.00, 0.96, 0.88) * 0.55
                  + maskBase * diff2 * vec3(0.80, 0.60, 0.50) * 0.15
-                 + vec3(spec);
+                 + vec3(specMask);
 
     // Blend: 100% mask colour at the boundary, fading to 0% at falloff distance
-    vec3 color = mix(litTeal, litMask, maskEffect);
+    vec3 color = mix(litFilament, litMask, maskEffect);
 
     gl_FragColor = vec4(color, 1.0);
   }
@@ -454,6 +590,17 @@ export function updateMaterial(material, displacementTexture, settings) {
   u.useDisplacement.value         = settings.useDisplacement         ? 1 : 0;
   u.textureAspect.value.set(settings.textureAspectU ?? 1, settings.textureAspectV ?? 1);
   u.boundaryFalloffDist.value       = settings.boundaryFalloff           ?? 0.0;
+
+  const f = resolveFilament(settings);
+  u.filamentColor.value.copy(f.color);
+  u.specStrength.value = f.specStrength;
+  u.shininess.value    = f.shininess;
+  u.sheen.value        = f.sheen;
+  u.metallic.value     = f.metallic;
+  u.ambientLevel.value = f.ambientLevel;
+  u.layerHeight.value   = settings.layerHeight ?? 0.2;
+  u.layerStrength.value = resolveLayerStrength(settings);
+  u.dispLod.value       = resolveDispLod(settings, displacementTexture || u.displacementMap.value);
 }
 
 // ── Internal ──────────────────────────────────────────────────────────────────
@@ -464,8 +611,10 @@ function buildUniforms(tex, settings) {
     size:   new THREE.Vector3(1, 1, 1),
     center: new THREE.Vector3(),
   };
+  const f = resolveFilament(settings);
   return {
     displacementMap: { value: tex || createFallbackTexture() },
+    dispLod:         { value: resolveDispLod(settings, tex) },
     mappingMode:     { value: settings.mappingMode ?? MODE_TRIPLANAR },
     scaleUV:         { value: new THREE.Vector2(settings.scaleU ?? 1, settings.scaleV ?? 1) },
     amplitude:       { value: settings.amplitude ?? 1.0 },
@@ -492,6 +641,14 @@ function buildUniforms(tex, settings) {
     boundaryEdgeCount:        { value: 0 },
     boundaryEdgeTexWidth:     { value: 1.0 },
     boundaryFalloffDist:        { value: settings.boundaryFalloff ?? 0.0 },
+    filamentColor:    { value: f.color },
+    specStrength:     { value: f.specStrength },
+    shininess:        { value: f.shininess },
+    sheen:            { value: f.sheen },
+    metallic:         { value: f.metallic },
+    ambientLevel:     { value: f.ambientLevel },
+    layerHeight:      { value: settings.layerHeight ?? 0.2 },
+    layerStrength:    { value: resolveLayerStrength(settings) },
   };
 }
 

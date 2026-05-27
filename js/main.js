@@ -8,7 +8,7 @@ import { initViewer, loadGeometry, setMeshMaterial, setMeshGeometry, setWirefram
 import { loadModelFile, computeBounds, getTriangleCount }  from './stlLoader.js';
 import { computeSmartResolution } from './smartResolution.js';
 import { loadAllThumbnails, loadFullPreset, loadCustomTexture, IMAGE_PRESETS }  from './presetTextures.js';
-import { createPreviewMaterial, updateMaterial } from './previewMaterial.js';
+import { createPreviewMaterial, updateMaterial, FILAMENT_PRESETS } from './previewMaterial.js';
 import { subdivide }          from './subdivision.js';
 import { regularizeMesh }     from './regularize.js';
 import { applyDisplacement }  from './displacement.js';
@@ -65,6 +65,12 @@ let _effectiveMapCacheKey = null;
 
 const settings = {
   mappingMode:   5,     // Triplanar default
+  // Filament preview appearance (visual only — does not affect exported mesh)
+  filamentType:  'pla',
+  filamentColor: '#39adad',
+  simulateLayers: false,
+  layerHeight:    0.2,
+  hideDisplacementMap: false,
   scaleU:        0.5,
   scaleV:        0.5,
   amplitude:     0.5,
@@ -254,6 +260,20 @@ const rotateApplyBtn   = document.getElementById('rotate-apply-btn');
 const rotateResetBtn   = document.getElementById('rotate-reset-btn');
 
 const mappingSelect   = document.getElementById('mapping-mode');
+const filamentTypeSelect = document.getElementById('filament-type');
+const filamentColorInput = document.getElementById('filament-color');
+const filamentColorHex   = document.getElementById('filament-color-hex');
+const filamentSwatches   = document.getElementById('filament-swatches');
+const simulateLayersChk  = document.getElementById('simulate-layers');
+const layerHeightSelect  = document.getElementById('layer-height');
+const layerHeightRow     = document.getElementById('layer-height-row');
+const hideDisplacementMapChk = document.getElementById('hide-displacement-map');
+// Common filament colours offered as quick-pick swatches next to the picker.
+const FILAMENT_SWATCH_COLORS = [
+  '#39adad', '#e8412e', '#ff7a00', '#f6c915', '#2ecc71', '#1f8feb',
+  '#7d4ff0', '#ff5fa2', '#f5f5f5', '#9aa0a6', '#2b2f33', '#1a1a1a',
+];
+let _filamentControlsReady = false;
 const scaleUSlider    = document.getElementById('scale-u');
 const scaleVSlider    = document.getElementById('scale-v');
 const lockScaleBtn    = document.getElementById('lock-scale');
@@ -1203,6 +1223,104 @@ function trapFocus(overlay) {
   overlay.addEventListener('keydown', handler);
 }
 
+// ── Filament preview controls ──────────────────────────────────────────────────
+
+function setupFilamentControls() {
+  if (_filamentControlsReady) return;
+  _filamentControlsReady = true;
+
+  // Populate the material dropdown from the preset table.
+  filamentTypeSelect.innerHTML = '';
+  for (const preset of FILAMENT_PRESETS) {
+    const opt = document.createElement('option');
+    opt.value = preset.id;
+    opt.dataset.i18nOpt = preset.labelKey;
+    opt.textContent = t(preset.labelKey);
+    filamentTypeSelect.appendChild(opt);
+  }
+
+  // Build quick-pick colour swatches.
+  filamentSwatches.innerHTML = '';
+  for (const color of FILAMENT_SWATCH_COLORS) {
+    const sw = document.createElement('button');
+    sw.type = 'button';
+    sw.className = 'filament-swatch';
+    sw.style.backgroundColor = color;
+    sw.dataset.color = color;
+    sw.setAttribute('aria-label', color);
+    sw.title = color;
+    sw.addEventListener('click', () => applyFilamentColor(color));
+    filamentSwatches.appendChild(sw);
+  }
+
+  filamentTypeSelect.value = settings.filamentType;
+  filamentColorInput.value = settings.filamentColor;
+  simulateLayersChk.checked = settings.simulateLayers;
+  layerHeightSelect.value = String(settings.layerHeight);
+  hideDisplacementMapChk.checked = settings.hideDisplacementMap;
+  _syncFilamentColorUI();
+  _syncLayerUI();
+
+  hideDisplacementMapChk.addEventListener('change', () => {
+    settings.hideDisplacementMap = hideDisplacementMapChk.checked;
+    updatePreview();
+    requestRender();
+    _autoSaveSettings();
+  });
+
+  simulateLayersChk.addEventListener('change', () => {
+    settings.simulateLayers = simulateLayersChk.checked;
+    _syncLayerUI();
+    updatePreview();
+    requestRender();
+    _autoSaveSettings();
+  });
+
+  layerHeightSelect.addEventListener('change', () => {
+    settings.layerHeight = parseFloat(layerHeightSelect.value);
+    updatePreview();
+    requestRender();
+    _autoSaveSettings();
+  });
+
+  filamentTypeSelect.addEventListener('change', () => {
+    settings.filamentType = filamentTypeSelect.value;
+    updatePreview();
+    requestRender();
+    _autoSaveSettings();
+  });
+
+  // `input` fires live while dragging the picker → smooth real-time preview.
+  filamentColorInput.addEventListener('input', () => {
+    settings.filamentColor = filamentColorInput.value;
+    _syncFilamentColorUI();
+    updatePreview();
+    requestRender();
+  });
+  filamentColorInput.addEventListener('change', () => _autoSaveSettings());
+}
+
+function applyFilamentColor(hex) {
+  settings.filamentColor = hex;
+  filamentColorInput.value = hex;
+  _syncFilamentColorUI();
+  updatePreview();
+  requestRender();
+  _autoSaveSettings();
+}
+
+function _syncFilamentColorUI() {
+  if (filamentColorHex) filamentColorHex.textContent = settings.filamentColor.toUpperCase();
+  filamentSwatches?.querySelectorAll('.filament-swatch').forEach(sw => {
+    sw.classList.toggle('active',
+      sw.dataset.color.toLowerCase() === settings.filamentColor.toLowerCase());
+  });
+}
+
+function _syncLayerUI() {
+  if (layerHeightRow) layerHeightRow.style.display = settings.simulateLayers ? '' : 'none';
+}
+
 // ── Event wiring ──────────────────────────────────────────────────────────────
 
 function wireEvents() {
@@ -1292,6 +1410,8 @@ function wireEvents() {
     updateCylinderUIVisibility();
     updatePreview();
   });
+
+  setupFilamentControls();
 
   cylinderSnapToggle.addEventListener('change', () => {
     settings.snapSeamlessWrap = cylinderSnapToggle.checked;
@@ -3753,6 +3873,29 @@ function buildParentFaceMap(subdivGeo) {
   return parentMap;
 }
 
+// Anti-alias the displacement texture for CPU baking: box-downsample it so one
+// texel ≈ one mesh edge. Sampling sparse vertices on a full-res fine texture
+// otherwise produces moiré that doesn't match the texture. Returns the original
+// when no downsampling is needed.
+function _filteredDisplacementImage(entry, edgeLen) {
+  const fallback = { imageData: entry?.imageData, width: entry?.width, height: entry?.height };
+  if (!entry || !entry.imageData || !entry.fullCanvas || !currentBounds) return fallback;
+  const md   = Math.max(currentBounds.size.x, currentBounds.size.y, currentBounds.size.z, 1e-4);
+  const tmax = Math.max(entry.width, entry.height, 1);
+  const scale = Math.max(1e-4, Math.min(settings.scaleU, settings.scaleV));
+  const texelsPerEdge = (edgeLen * tmax) / (scale * md);
+  if (!(texelsPerEdge > 1.05)) return fallback; // mesh already finer than texels
+  const tw = Math.max(8, Math.round(entry.width  / texelsPerEdge));
+  const th = Math.max(8, Math.round(entry.height / texelsPerEdge));
+  const c = document.createElement('canvas');
+  c.width = tw; c.height = th;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(entry.fullCanvas, 0, 0, tw, th);
+  return { imageData: ctx.getImageData(0, 0, tw, th), width: tw, height: th };
+}
+
 function getEffectiveMapEntry() {
   if (!activeMapEntry || settings.textureSmoothing === 0) {
     _effectiveMapCache    = null;
@@ -3823,6 +3966,13 @@ function updatePreview() {
     textureAspectU: tmax / Math.max(tw, 1),
     textureAspectV: tmax / Math.max(th, 1),
   };
+
+  // "Hide displacement map": zero the texture amplitude so the bare model shows,
+  // while keeping the shader active (filament finish + simulated layer lines).
+  if (settings.hideDisplacementMap) {
+    fullSettings.amplitude = 0;
+    fullSettings.useDisplacement = false;
+  }
 
   if (!activeMapEntry) {
     // No map yet — plain material
@@ -4447,12 +4597,13 @@ async function handleExport(format = 'stl') {
     setProgress(0.38, t('progress.applyingDisplacement', { n: subTriCount.toLocaleString() }));
 
     const exportEntry = getEffectiveMapEntry();
+    const exportImg = _filteredDisplacementImage(exportEntry, settings.refineLength);
     displaced = await runAsync(() =>
       applyDisplacement(
         subdivided,
-        exportEntry.imageData,
-        exportEntry.width,
-        exportEntry.height,
+        exportImg.imageData,
+        exportImg.width,
+        exportImg.height,
         settings,
         currentBounds,
         (p) => setProgress(0.38 + p * 0.32, t('progress.displacingVertices'))
@@ -4712,12 +4863,13 @@ async function bakeTextures() {
     setBakeProgress(0.47, t('progress.applyingDisplacement', { n: subTriCount.toLocaleString() }));
 
     const exportEntry = getEffectiveMapEntry();
+    const bakeImg = _filteredDisplacementImage(exportEntry, settings.refineLength);
     displaced = await runAsync(() =>
       applyDisplacement(
         subdivided,
-        exportEntry.imageData,
-        exportEntry.width,
-        exportEntry.height,
+        bakeImg.imageData,
+        bakeImg.width,
+        bakeImg.height,
         settings,
         currentBounds,
         (p) => setBakeProgress(0.47 + p * 0.40, t('progress.displacingVertices'))
@@ -4986,6 +5138,7 @@ const PERSISTED_KEYS = [
   // null means "fall back to AABB defaults", which is what fresh loads get.
   'snapSeamlessWrap', 'cylinderCenterX', 'cylinderCenterY', 'cylinderRadius',
   'cylinderPanelMinimized',
+  'filamentType', 'filamentColor', 'simulateLayers', 'layerHeight', 'hideDisplacementMap',
 ];
 
 function getSettingsSnapshot() {
@@ -5063,6 +5216,30 @@ function applySettingsSnapshot(snap) {
   settings.lockScale = wantLock;
   lockScaleBtn.classList.toggle('active', wantLock);
   lockScaleBtn.setAttribute('aria-pressed', String(wantLock));
+
+  // Filament preview appearance
+  if (snap.filamentType != null && filamentTypeSelect) {
+    settings.filamentType = snap.filamentType;
+    filamentTypeSelect.value = snap.filamentType;
+  }
+  if (snap.filamentColor != null && filamentColorInput) {
+    settings.filamentColor = snap.filamentColor;
+    filamentColorInput.value = snap.filamentColor;
+  }
+  if (snap.simulateLayers != null && simulateLayersChk) {
+    settings.simulateLayers = !!snap.simulateLayers;
+    simulateLayersChk.checked = settings.simulateLayers;
+  }
+  if (snap.layerHeight != null && layerHeightSelect) {
+    settings.layerHeight = snap.layerHeight;
+    layerHeightSelect.value = String(snap.layerHeight);
+  }
+  if (snap.hideDisplacementMap != null && hideDisplacementMapChk) {
+    settings.hideDisplacementMap = !!snap.hideDisplacementMap;
+    hideDisplacementMapChk.checked = settings.hideDisplacementMap;
+  }
+  _syncFilamentColorUI();
+  _syncLayerUI();
 
   // Checkboxes
   if (snap.symmetricDisplacement != null) {
