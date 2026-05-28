@@ -1097,7 +1097,13 @@ async function selectPreset(idx, swatchEl, applyDefaults = true) {
   const entry = PRESETS[idx];
   if (!entry) return;
   activeMapName.textContent = entry.name;
-  if (applyDefaults) {
+  // When ANY zone is already textured (or the click is going to be assigned
+  // to a zone), keep the global scale/smoothing untouched — every zone shares
+  // one mapping, so applying a preset's defaultScale would visibly shift all
+  // previously-textured zones. Defaults only apply on a true fresh start.
+  const willAssignToZone = !!_activeZone();
+  const anyZoneTextured  = zones.some(z => z.map);
+  if (applyDefaults && !willAssignToZone && !anyZoneTextured) {
     resetTextureSmoothing();
     if (entry.defaultScale != null) _applyScaleU(entry.defaultScale);
   }
@@ -3472,7 +3478,9 @@ function createZoneFromSelection() {
 }
 
 function selectZone(id) {
-  activeZoneId = (activeZoneId === id) ? null : id;
+  // Selecting always sets — no toggle off — so the next grid click reliably
+  // assigns to this zone. (Deselection happens when the builder closes.)
+  activeZoneId = id;
   refreshZonesUI();
   refreshZoneOverlays();
 }
