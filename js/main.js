@@ -19,6 +19,7 @@ import { buildAdjacency, bucketFill,
 import { runFastDiagnostics, runExpensiveDiagnostics,
          getEdgePositions, getShellAssignments } from './meshValidation.js';
 import { t, initLang, setLang, getLang, applyTranslations, TRANSLATIONS } from './i18n.js';
+import { showToast } from './toast.js';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -944,7 +945,7 @@ function populateLanguageSelector() {
     if (!ok) {
       // Revert the dropdown to the language that is actually active
       select.value = getLang();
-      alert('Could not load the selected language. Please check your connection and try again.');
+      showToast(t('alerts.langLoadFailed'), 'error');
       return;
     }
 
@@ -1119,6 +1120,7 @@ async function selectPreset(idx, swatchEl, applyDefaults = true) {
       full = PRESETS[idx];
     } catch (err) {
       console.error('Failed to load full texture:', err);
+      showToast(t('alerts.textureLoadFailed', { msg: err.message }), 'error');
       swatchEl.classList.remove('preset-loading-full');
       return;
     }
@@ -1375,7 +1377,7 @@ function wireEvents() {
     dropZone.classList.remove('drag-over');
     const files = [...e.dataTransfer.files];
     const bmFile = files.find(f => /\.bumpmesh$/i.test(f.name));
-    if (bmFile) { importProject(bmFile).catch(err => alert(t('alerts.importFailed', { msg: err.message }))); return; }
+    if (bmFile) { importProject(bmFile).catch(err => showToast(t('alerts.importFailed', { msg: err.message }), 'error')); return; }
     const file = files.find(f => /\.(stl|obj|3mf)$/i.test(f.name));
     if (file) handleModelFile(file);
   });
@@ -1436,6 +1438,7 @@ function wireEvents() {
       }
     } catch (err) {
       console.error('Failed to load texture:', err);
+      showToast(t('alerts.textureLoadFailed', { msg: err.message }), 'error');
     }
     // Reset the file input so re-uploading the same filename still triggers 'change'.
     textureInput.value = '';
@@ -2944,6 +2947,10 @@ function loadDefaultCube() {
 
 async function handleModelFile(file) {
   _undoApplyDepth++;
+  const loadingOverlay = document.getElementById('model-loading');
+  if (loadingOverlay) loadingOverlay.classList.remove('hidden');
+  // Yield a frame so the overlay paints before the (potentially blocking) parse.
+  await new Promise(requestAnimationFrame);
   try {
     const { geometry, bounds, nanCount, degenerateCount } = await loadModelFile(file);
 
@@ -2964,6 +2971,7 @@ async function handleModelFile(file) {
     const removedCount = (nanCount ?? 0) + (degenerateCount ?? 0);
     if (removedCount > 0) {
       console.warn(`Removed ${nanCount} NaN and ${degenerateCount} degenerate triangles at load time`);
+      showToast(t('alerts.degenerateTrianglesRemoved', { n: removedCount }), 'info');
     }
 
     // Dispose old preview material and reset state for the new mesh
@@ -3084,8 +3092,9 @@ async function handleModelFile(file) {
     updatePreview();
   } catch (err) {
     console.error('Failed to load model:', err);
-    alert(t('alerts.loadFailed', { msg: err.message }));
+    showToast(t('alerts.loadFailed', { msg: err.message }), 'error');
   } finally {
+    if (loadingOverlay) loadingOverlay.classList.add('hidden');
     _undoApplyDepth--;
     // Mask indices reference the freshly-loaded triangle set, so any prior
     // history is meaningless for the new geometry.
@@ -4949,6 +4958,7 @@ async function handleExport(format = 'stl') {
     exportSucceeded = true;
 
     setProgress(1.0, t('progress.done'));
+    showToast(t('toast.exportDone'), 'success');
     setTimeout(() => {
       exportProgress.classList.add('hidden');
       setProgress(0, '');
@@ -4956,9 +4966,9 @@ async function handleExport(format = 'stl') {
   } catch (err) {
     console.error('Export failed:', err);
     if (/maximum size|out of memory|alloc/i.test(err.message)) {
-      alert(t('alerts.exportOOM'));
+      showToast(t('alerts.exportOOM'), 'error', { duration: 0 });
     } else {
-      alert(t('alerts.exportFailed', { msg: err.message }));
+      showToast(t('alerts.exportFailed', { msg: err.message }), 'error');
     }
   } finally {
     // Dispose all intermediate geometries regardless of success, failure, or abort.
@@ -5046,6 +5056,8 @@ function setBakeProgress(fraction, label) {
 // mesh's triangle indices. Final decimation still happens on Export.
 async function bakeTextures() {
   if (!currentGeometry || !activeMapEntry || isBaking || isExporting) return;
+  // Bake is destructive: it replaces the working mesh and clears undo history.
+  if (!confirm(t('alerts.bakeConfirm'))) return;
   isBaking = true;
   bakeBtn.classList.add('busy');
   bakeBtn.disabled = true;
@@ -5203,13 +5215,14 @@ async function bakeTextures() {
 
     succeeded = true;
     setBakeProgress(1.0, t('progress.done'));
+    showToast(t('toast.bakeDone'), 'success');
     setTimeout(() => { bakeProgress.classList.add('hidden'); setBakeProgress(0, ''); }, 1200);
   } catch (err) {
     console.error('Bake failed:', err);
     if (/maximum size|out of memory|alloc/i.test(err.message)) {
-      alert(t('alerts.exportOOM'));
+      showToast(t('alerts.exportOOM'), 'error', { duration: 0 });
     } else {
-      alert(t('alerts.bakeFailed', { msg: err.message }));
+      showToast(t('alerts.bakeFailed', { msg: err.message }), 'error');
     }
   } finally {
     if (subdivided) subdivided.dispose();
@@ -5241,7 +5254,8 @@ function adoptBakedGeometry(geometry, bounds, opts = {}) {
 
   currentGeometry = geometry;
   currentBounds   = bounds;
-  currentStlName  = `${currentStlName}_baked`;
+  // Avoid cumulative "_baked_baked" suffixes on repeated bakes.
+  if (!/_baked$/.test(currentStlName)) currentStlName = `${currentStlName}_baked`;
   checkAmplitudeWarning();
 
   geometry = currentGeometry;
@@ -5709,7 +5723,7 @@ exportGoBtn.addEventListener('click', async () => {
     _downloadBlob(new Blob([zipped], { type: 'application/octet-stream' }),
                   (currentStlName || 'bumpmesh') + '.bumpmesh');
   } catch (err) {
-    alert(t('alerts.exportFailed', { msg: err.message }));
+    showToast(t('alerts.exportFailed', { msg: err.message }), 'error');
   }
 });
 
@@ -5829,7 +5843,7 @@ importProjectInput.addEventListener('change', async (e) => {
   if (!file) return;
   importProjectInput.value = ''; // reset so the same file can be re-imported
   try { await importProject(file); }
-  catch (err) { alert(t('alerts.importFailed', { msg: err.message })); }
+  catch (err) { showToast(t('alerts.importFailed', { msg: err.message }), 'error'); }
 });
 
 async function importProject(file) {
